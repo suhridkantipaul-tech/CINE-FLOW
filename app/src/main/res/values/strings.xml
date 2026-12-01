@@ -1,0 +1,28 @@
+<resources>
+    <string name="app_name">CINEFLOW PRO</string>
+    <string name="tagline">Capture Beyond Reality.</string>
+
+    <!-- Navigation Sections -->
+    <string name="nav_camera">CAMERA</string>
+    <string name="nav_cinematic">CINEMATIC</string>
+    <string name="nav_color_lab">COLOR LAB</string>
+    <string name="nav_lens_studio">LENS STUDIO</string>
+    <string name="nav_gallery">GALLERY</string>
+
+    <!-- Permissions -->
+    <string name="perm_camera_title">Camera Access Required</string>
+    <string name="perm_camera_desc">CINEFLOW PRO needs camera access for live viewfinder monitoring, manual sensor controls, and real-time GPU portrait video recording.</string>
+    <string name="perm_audio_note">Microphone access enables synchronized AAC audio capture and live VU metering.</string>
+    <string name="perm_grant_button">Enable Camera &amp; Audio</string>
+    <string name="perm_open_settings">Open App Settings</string>
+
+    <!-- Monitoring & Warnings -->
+    <string name="simulated_depth_disclaimer">Simulated segmentation-based depth separation (not physical optical aperture)</string>
+    <string name="simulated_lens_disclaimer">Visual field-of-view &amp; optical character simulation unless physical lens is switched</string>
+    <string name="perf_warning_fps">Pipeline below target FPS — switch to Balanced or Performance profile</string>
+    <string name="thermal_warning_label">Elevated device temperature detected</string>
+
+    <!-- Gallery & Export -->
+    <string name="gallery_empty_title">No Cinema Clips Yet</string>
+    <string name="gallery_empty_desc">Record 1080p video with real-time portrait bokeh, 3D LUTs, and lens effects in Camera or Cinematic mode.</string>
+</resources>

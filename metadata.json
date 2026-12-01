@@ -1,0 +1,6 @@
+{
+  "name": "CINEFLOW PRO",
+  "description": "Professional cinematic videography camera with real-time portrait segmentation bokeh, 3D LUT color lab, lens studio, manual controls, and GPU-recorded 1080p video.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
