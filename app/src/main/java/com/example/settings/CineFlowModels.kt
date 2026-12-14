@@ -196,6 +196,28 @@ data class ManualCameraSettings(
     val exposureLocked: Boolean = false
 )
 
+enum class LogHardwareTier(
+    val shortBadge: String,
+    val honestDescription: String
+) {
+    CUSTOM_FLAT_ISP(
+        "FLAT ISP LOG",
+        "Custom Flat Profile: Camera2 linear tone-map curve + flat log transfer (not native vendor LOG)"
+    ),
+    CUSTOM_FLAT_PROFILE(
+        "CUSTOM FLAT",
+        "Custom Flat Profile: Shadow-lifted, highlight-preserving flat curve (not native vendor LOG)"
+    )
+}
+
+data class FormatCapabilityOption(
+    val resolution: VideoResolution,
+    val fps: Int,
+    val isSupported: Boolean,
+    val maxSensorFps: Int? = null,
+    val unavailableReason: String? = null
+)
+
 data class CameraLensOption(
     val cameraId: String,
     val label: String,
@@ -209,8 +231,28 @@ data class CameraLensOption(
     val exposureCompRange: Range<Int>,
     val exposureCompStep: Float,
     val supportedAwbModes: List<Int>,
-    val supportsVideoStabilization: Boolean
-)
+    val supportsVideoStabilization: Boolean,
+    val supportsContrastCurveTonemap: Boolean = false,
+    val tonemapMaxCurvePoints: Int = 0,
+    val supports10BitHlg: Boolean = false,
+    val aeTargetFpsRanges: List<Range<Int>> = emptyList(),
+    val formatMatrix: List<FormatCapabilityOption> = emptyList()
+) {
+    fun isFormatSupported(resolution: VideoResolution, fps: Int): Boolean {
+        if (formatMatrix.isEmpty()) return fps == 30 && resolution != VideoResolution.UHD_4K
+        return formatMatrix.firstOrNull { it.resolution == resolution && it.fps == fps }?.isSupported ?: false
+    }
+
+    fun formatStatus(resolution: VideoResolution, fps: Int): FormatCapabilityOption? =
+        formatMatrix.firstOrNull { it.resolution == resolution && it.fps == fps }
+
+    val logHardwareTier: LogHardwareTier
+        get() = if (supportsContrastCurveTonemap) {
+            LogHardwareTier.CUSTOM_FLAT_ISP
+        } else {
+            LogHardwareTier.CUSTOM_FLAT_PROFILE
+        }
+}
 
 data class DeviceCapabilities(
     val availableCameras: List<CameraLensOption> = emptyList(),
@@ -222,7 +264,8 @@ data class DeviceCapabilities(
     val glEsVersion: String = "3.0",
     val totalRamMb: Long = 0L,
     val availableRamMb: Long = 0L,
-    val recommendedProfile: PerformanceProfile = PerformanceProfile.BALANCED
+    val recommendedProfile: PerformanceProfile = PerformanceProfile.BALANCED,
+    val defaultFormatMatrix: List<FormatCapabilityOption> = emptyList()
 )
 
 enum class ThermalState(val label: String, val isWarning: Boolean) {

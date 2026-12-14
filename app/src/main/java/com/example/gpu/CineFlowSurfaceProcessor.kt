@@ -34,7 +34,11 @@ data class GpuPipelineParams(
     val lutIntensity: Float = 0.85f,
     val showFocusPeaking: Boolean = false,
     val performanceProfile: PerformanceProfile = PerformanceProfile.BALANCED,
-    val bypassEffectsForCompare: Boolean = false
+    val bypassEffectsForCompare: Boolean = false,
+    val logModeEnabled: Boolean = false,
+    val logMonitorRec709: Boolean = true,
+    val logSplitCompare: Boolean = false,
+    val logSplitPosition: Float = 0.5f
 )
 
 class CineFlowSurfaceProcessor(
@@ -87,7 +91,8 @@ class CineFlowSurfaceProcessor(
     private var fboBokehB = 0
     private var texBokehB = 0
     private var fboFinal = 0
-    private var texFinal = 0
+    private var texRecord = 0
+    private var texPreview = 0
     private var fboWidth = 0
     private var fboHeight = 0
 
@@ -345,24 +350,36 @@ class CineFlowSurfaceProcessor(
             fpsWindowStartNs = nowNs
         }
 
-        // Identify Preview target matrix so intermediate FBOs render in upright portrait coordinates
+        // Identify Preview target matrix so intermediate FBOs render in upright coordinates
         val previewTarget = outputSurfaces.values.firstOrNull {
             (it.surfaceOutput.targets and CameraEffect.PREVIEW) != 0
         } ?: outputSurfaces.values.firstOrNull()
+        val videoTarget = outputSurfaces.values.firstOrNull {
+            (it.surfaceOutput.targets and CameraEffect.VIDEO_CAPTURE) != 0
+        }
+
+        val p = params
+        val bypass = p.bypassEffectsForCompare
+        val bokehActive = !bypass && p.bokeh.enabled && hasValidMask
 
         if (previewTarget != null) {
             previewTarget.surfaceOutput.updateTransformMatrix(previewMatrix, stMatrix)
             hasPreviewMatrix = true
-            val targetSize = previewTarget.surfaceOutput.size
-            // Cap working FBO resolution at 1080p for smooth thermal & 30fps performance
-            val w = targetSize.width.coerceIn(480, 1080)
-            val h = targetSize.height.coerceIn(480, 1920)
+            val pSize = previewTarget.surfaceOutput.size
+            val vSize = videoTarget?.surfaceOutput?.size
+            val pLong = maxOf(pSize.width, pSize.height).coerceAtLeast(480)
+            val vLong = vSize?.let { maxOf(it.width, it.height) } ?: pLong
+            // Use up to 4K (3840) when not running heavy multi-pass Bokeh; cap at 1080p during Bokeh for 30fps stability
+            val maxAllowedLong = if (bokehActive) 1920 else 3840
+            val desiredLong = maxOf(pLong, vLong).coerceIn(480, maxAllowedLong)
+            val scale = desiredLong.toFloat() / pLong.toFloat()
+            val w = ((pSize.width * scale).toInt()).coerceIn(480, 3840)
+            val h = ((pSize.height * scale).toInt()).coerceIn(480, 3840)
             ensureFbos(w, h)
         } else {
             ensureFbos(1080, 1920)
         }
 
-        val p = params
         ensureLutTexture(p.lut)
 
         GLES30.glBindVertexArray(vaoId)
@@ -381,7 +398,6 @@ class CineFlowSurfaceProcessor(
             if (hasPreviewMatrix) previewMatrix else stMatrix,
             0
         )
-        val bypass = p.bypassEffectsForCompare
         GLES30.glUniform1f(
             GLES30.glGetUniformLocation(progPreprocess, "uZoomCrop"),
             if (bypass) 1.0f else p.lens.lensSimulation.zoomCropFactor
@@ -396,10 +412,9 @@ class CineFlowSurfaceProcessor(
         )
         drawQuad(progPreprocess, identityMatrix)
 
-        val bokehActive = !bypass && p.bokeh.enabled && hasValidMask
         if (bokehActive) {
-            val maskW = (fboWidth / 2).coerceAtLeast(240)
-            val maskH = (fboHeight / 2).coerceAtLeast(240)
+            val maskW = (fboWidth / 2).coerceIn(240, 540)
+            val maskH = (fboHeight / 2).coerceIn(240, 960)
 
             // PASS 2: Mask Edge Refinement & Foreground Protection
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboMask)
@@ -450,6 +465,7 @@ class CineFlowSurfaceProcessor(
         } else texScene
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboFinal)
+        GLES30.glDrawBuffers(2, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1), 0)
         GLES30.glViewport(0, 0, fboWidth, fboHeight)
         GLES30.glUseProgram(progComposite)
 
@@ -476,17 +492,23 @@ class CineFlowSurfaceProcessor(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uBokehIntensity"), p.bokeh.bokehIntensity)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uDepthIntensity"), p.bokeh.depthIntensity)
 
-        val lutActive = !bypass && p.lut != null && uploadedLutSize > 0
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uLogMode"), if (p.logModeEnabled) 1f else 0f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uLogMonitorRec709"), if (p.logMonitorRec709) 1f else 0f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uLogSplitCompare"), if (p.logSplitCompare) 1f else 0f)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uLogSplitPos"), p.logSplitPosition.coerceIn(0.05f, 0.95f))
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uBypassCompare"), if (bypass) 1f else 0f)
+
+        val lutActive = p.lut != null && uploadedLutSize > 0
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uLutEnabled"), if (lutActive) 1f else 0f)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uLutIntensity"), p.lutIntensity)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uLutSize"), uploadedLutSize.coerceAtLeast(2).toFloat())
 
         val g = p.grading
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uExposure"), if (bypass) 0f else g.exposure)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uContrast"), if (bypass) 0f else g.contrast)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uSaturation"), if (bypass) 0f else g.saturation)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uTemperature"), if (bypass) 0f else g.temperature)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uTint"), if (bypass) 0f else g.tint)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uExposure"), g.exposure)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uContrast"), g.contrast)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uSaturation"), g.saturation)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uTemperature"), g.temperature)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uTint"), g.tint)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uHighlights"), if (bypass) 0f else g.highlights)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uShadows"), if (bypass) 0f else g.shadows)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uWhites"), if (bypass) 0f else g.whites)
@@ -495,19 +517,19 @@ class CineFlowSurfaceProcessor(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uSharpness"), if (bypass) 0f else g.sharpness)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uFade"), if (bypass) 0f else g.fade)
 
-        val totalVig = if (bypass) 0f else (g.vignette + p.lens.vignette).coerceIn(0f, 1f)
+        val totalVig = (g.vignette + p.lens.vignette).coerceIn(0f, 1f)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uVignette"), totalVig)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uAnamorphicFlare"), if (bypass) 0f else p.lens.anamorphicFlare)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uBloom"), if (bypass) 0f else p.lens.bloom)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uHalation"), if (bypass) 0f else p.lens.halation)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uDiffusion"), if (bypass) 0f else p.lens.diffusion)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uHighlightGlow"), if (bypass) 0f else p.lens.highlightGlow)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uFilmGrain"), if (bypass) 0f else p.lens.filmGrain)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uAnamorphicFlare"), p.lens.anamorphicFlare)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uBloom"), p.lens.bloom)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uHalation"), p.lens.halation)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uDiffusion"), p.lens.diffusion)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uHighlightGlow"), p.lens.highlightGlow)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(progComposite, "uFilmGrain"), p.lens.filmGrain)
         drawQuad(progComposite, identityMatrix)
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
-        // PASS 5: Blit processed frame to every CameraX SurfaceOutput (Preview AND VideoCapture!)
+        // PASS 5: Blit texPreview -> PREVIEW (with Monitoring LUT + Focus Peaking), texRecord -> VIDEO_CAPTURE (clean LOG or graded)
         for (target in outputSurfaces.values) {
             val isPreview = (target.surfaceOutput.targets and CameraEffect.PREVIEW) != 0
             val outSize = target.surfaceOutput.size
@@ -515,7 +537,7 @@ class CineFlowSurfaceProcessor(
             GLES30.glViewport(0, 0, outSize.width, outSize.height)
             GLES30.glUseProgram(progBlit)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texFinal)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (isPreview) texPreview else texRecord)
             GLES30.glUniform1i(GLES30.glGetUniformLocation(progBlit, "uFinalTex"), 0)
             GLES30.glUniform2f(GLES30.glGetUniformLocation(progBlit, "uTexelSize"), 1f / fboWidth, 1f / fboHeight)
             // Focus peaking is strictly a preview monitoring aid — never burned into recorded video
@@ -543,7 +565,7 @@ class CineFlowSurfaceProcessor(
             core.swapBuffers(target.eglSurface)
         }
 
-        // Optional Time-Lapse encoder surface feed
+        // Optional Time-Lapse encoder surface feed (uses clean recording output texRecord)
         if (extraEncoderEglSurface != EGL14.EGL_NO_SURFACE && extraFrameCaptureIntervalNs > 0L) {
             if (lastExtraCaptureNs == 0L || (nowNs - lastExtraCaptureNs) >= extraFrameCaptureIntervalNs) {
                 lastExtraCaptureNs = nowNs
@@ -551,7 +573,7 @@ class CineFlowSurfaceProcessor(
                 GLES30.glViewport(0, 0, extraEncoderWidth, extraEncoderHeight)
                 GLES30.glUseProgram(progBlit)
                 GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texFinal)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texRecord)
                 GLES30.glUniform1i(GLES30.glGetUniformLocation(progBlit, "uFinalTex"), 0)
                 GLES30.glUniform2f(GLES30.glGetUniformLocation(progBlit, "uTexelSize"), 1f / fboWidth, 1f / fboHeight)
                 GLES30.glUniform1f(GLES30.glGetUniformLocation(progBlit, "uFocusPeaking"), 0f)
@@ -575,8 +597,8 @@ class CineFlowSurfaceProcessor(
         deleteFbos()
         fboWidth = width
         fboHeight = height
-        val halfW = (width / 2).coerceAtLeast(240)
-        val halfH = (height / 2).coerceAtLeast(240)
+        val halfW = (width / 2).coerceIn(240, 540)
+        val halfH = (height / 2).coerceIn(240, 960)
 
         val scenePair = createFbo(width, height)
         fboScene = scenePair.first
@@ -594,9 +616,33 @@ class CineFlowSurfaceProcessor(
         fboBokehB = bokehBPair.first
         texBokehB = bokehBPair.second
 
-        val finalPair = createFbo(width, height)
-        fboFinal = finalPair.first
-        texFinal = finalPair.second
+        val dualFinal = createDualAttachmentFbo(width, height)
+        fboFinal = dualFinal.first
+        texRecord = dualFinal.second.first
+        texPreview = dualFinal.second.second
+    }
+
+    private fun createDualAttachmentFbo(w: Int, h: Int): Pair<Int, Pair<Int, Int>> {
+        val fbos = IntArray(1)
+        val texs = IntArray(2)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glGenTextures(2, texs, 0)
+
+        for (i in 0..1) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texs[i])
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        }
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbos[0])
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, texs[0], 0)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT1, GLES30.GL_TEXTURE_2D, texs[1], 0)
+        GLES30.glDrawBuffers(2, intArrayOf(GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_COLOR_ATTACHMENT1), 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return fbos[0] to (texs[0] to texs[1])
     }
 
     private fun createFbo(w: Int, h: Int): Pair<Int, Int> {
@@ -646,11 +692,11 @@ class CineFlowSurfaceProcessor(
 
     private fun deleteFbos() {
         val fbos = intArrayOf(fboScene, fboMask, fboBokehA, fboBokehB, fboFinal).filter { it != 0 }.toIntArray()
-        val texs = intArrayOf(texScene, texMaskRefined, texBokehA, texBokehB, texFinal).filter { it != 0 }.toIntArray()
+        val texs = intArrayOf(texScene, texMaskRefined, texBokehA, texBokehB, texRecord, texPreview).filter { it != 0 }.toIntArray()
         if (fbos.isNotEmpty()) GLES30.glDeleteFramebuffers(fbos.size, fbos, 0)
         if (texs.isNotEmpty()) GLES30.glDeleteTextures(texs.size, texs, 0)
         fboScene = 0; fboMask = 0; fboBokehA = 0; fboBokehB = 0; fboFinal = 0
-        texScene = 0; texMaskRefined = 0; texBokehA = 0; texBokehB = 0; texFinal = 0
+        texScene = 0; texMaskRefined = 0; texBokehA = 0; texBokehB = 0; texRecord = 0; texPreview = 0
     }
 
     fun release() {

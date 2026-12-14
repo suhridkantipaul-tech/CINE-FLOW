@@ -70,6 +70,13 @@ data class CineFlowUiState(
     val torchEnabled: Boolean = false,
     val zoomRatio: Float = 1.0f,
 
+    // LOG Video & Separated Monitoring
+    val logModeEnabled: Boolean = false,
+    val logMonitoringRec709Enabled: Boolean = true,
+    val logSplitCompare: Boolean = false,
+    val logSplitPosition: Float = 0.5f,
+    val audioRecordingEnabled: Boolean = true,
+
     // Recording
     val isRecording: Boolean = false,
     val recordingDurationMs: Long = 0L,
@@ -171,26 +178,39 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
             if (!recording && savedUri != null && displayName != null) {
                 val s = _uiState.value
                 val activeLutName = s.availableLuts.firstOrNull { it.id == s.activeLutId }?.name ?: "None"
+                val activeLens = activeLensOption()
+                val logLabel = if (s.logModeEnabled) {
+                    activeLens?.logHardwareTier?.shortBadge ?: "CUSTOM FLAT"
+                } else ""
                 galleryRepo.saveSidecarMetadata(
                     displayName,
                     ClipSidecarMetadata(
-                        lutName = activeLutName,
+                        lutName = if (s.logModeEnabled) "Clean LOG (Unbaked)" else activeLutName,
                         cameraMode = s.cameraMode.displayName,
                         lensSimulation = s.lensEffects.lensSimulation.label,
                         codec = s.videoCodec.label,
                         targetFps = s.targetFps,
-                        bokehEnabled = s.bokehDepth.enabled
+                        bokehEnabled = s.bokehDepth.enabled,
+                        isLogProfile = s.logModeEnabled,
+                        logProfileLabel = logLabel,
+                        monitoringLutName = if (s.logModeEnabled && s.logMonitoringRec709Enabled) {
+                            if (activeLutName != "None") "Rec.709 + $activeLutName" else "Rec.709"
+                        } else activeLutName
                     )
                 )
                 refreshGallery()
-                audioMonitor.startIdleMonitoring(viewModelScope)
+                if (s.audioRecordingEnabled) {
+                    audioMonitor.startIdleMonitoring(viewModelScope)
+                }
             }
             _uiState.update {
                 it.copy(
                     isRecording = recording,
                     recordingDurationMs = durationMs,
                     lastSavedClipUri = savedUri ?: it.lastSavedClipUri,
-                    statusBannerMessage = if (!recording && savedUri != null) "Saved $displayName" else it.statusBannerMessage
+                    statusBannerMessage = if (!recording && savedUri != null) {
+                        if (it.logModeEnabled) "Saved clean LOG clip: $displayName" else "Saved $displayName"
+                    } else it.statusBannerMessage
                 )
             }
         },
@@ -257,7 +277,10 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
                         monitoring = prefs.monitoring,
                         videoCodec = prefs.preferredCodec,
                         resolution = prefs.preferredResolution,
-                        targetFps = prefs.preferredFps
+                        targetFps = prefs.preferredFps,
+                        logModeEnabled = prefs.logModeEnabled,
+                        logMonitoringRec709Enabled = prefs.logMonitoringRec709Enabled,
+                        audioRecordingEnabled = prefs.audioRecordingEnabled
                     )
                 }
                 syncGpuPipeline()
@@ -306,13 +329,14 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun startCamera(lifecycleOwner: LifecycleOwner, surfaceProvider: Preview.SurfaceProvider) {
-        audioMonitor.startIdleMonitoring(viewModelScope)
+        if (_uiState.value.audioRecordingEnabled) {
+            audioMonitor.startIdleMonitoring(viewModelScope)
+        }
         cameraController.initialize(lifecycleOwner, surfaceProvider) { caps ->
             val defaultCam = caps.availableCameras.firstOrNull { !it.isFront } ?: caps.availableCameras.firstOrNull()
             _uiState.update { s ->
-                val validRes = if (caps.supportedResolutions.contains(s.resolution)) s.resolution else VideoResolution.FHD_1080P
+                val (validRes, validFps) = resolveBestSupportedFormat(defaultCam, s.resolution, s.targetFps, caps)
                 val validCodec = if (s.videoCodec == VideoCodec.H265 && !caps.supportsH265Hardware) VideoCodec.H264 else s.videoCodec
-                val validFps = if (caps.supportedFps.contains(s.targetFps)) s.targetFps else 30
                 s.copy(
                     capabilities = caps,
                     activeCameraId = defaultCam?.cameraId,
@@ -322,12 +346,16 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
                     performanceProfile = caps.recommendedProfile
                 )
             }
+            val current = _uiState.value
+            cameraController.applyManualAndLogSettings(current.manualSettings, defaultCam, current.logModeEnabled)
             syncGpuPipeline()
         }
     }
 
     fun onPermissionsGranted() {
-        audioMonitor.startIdleMonitoring(viewModelScope)
+        if (_uiState.value.audioRecordingEnabled) {
+            audioMonitor.startIdleMonitoring(viewModelScope)
+        }
     }
 
     fun selectSection(section: MainSection) {
@@ -372,13 +400,20 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
                 resolution = _uiState.value.resolution,
                 fps = _uiState.value.targetFps,
                 slowMotion = nextSlowMo,
+                logEnabled = _uiState.value.logModeEnabled,
                 lensOption = activeLens
+            )
+            cameraController.applyManualAndLogSettings(
+                _uiState.value.manualSettings,
+                activeLens,
+                _uiState.value.logModeEnabled
             )
         }
         syncGpuPipeline()
     }
 
     fun switchCamera(cameraId: String? = null) {
+        if (_uiState.value.isRecording) return
         val cams = _uiState.value.capabilities.availableCameras
         if (cams.isEmpty()) return
         val nextLens = if (cameraId != null) {
@@ -388,29 +423,125 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
             cams[(currIdx + 1) % cams.size]
         } ?: return
 
-        _uiState.update { it.copy(activeCameraId = nextLens.cameraId, torchEnabled = false) }
+        val (validRes, validFps) = resolveBestSupportedFormat(
+            lens = nextLens,
+            requestedRes = _uiState.value.resolution,
+            requestedFps = _uiState.value.targetFps,
+            caps = _uiState.value.capabilities
+        )
+        val adjustedNotice = if (validRes != _uiState.value.resolution || validFps != _uiState.value.targetFps) {
+            "${nextLens.label} adjusted to ${validRes.label} ${validFps}fps"
+        } else null
+
+        _uiState.update {
+            it.copy(
+                activeCameraId = nextLens.cameraId,
+                resolution = validRes,
+                targetFps = validFps,
+                torchEnabled = false,
+                statusBannerMessage = adjustedNotice ?: it.statusBannerMessage
+            )
+        }
         cameraController.rebind(
             cameraId = nextLens.cameraId,
-            resolution = _uiState.value.resolution,
-            fps = _uiState.value.targetFps,
+            resolution = validRes,
+            fps = validFps,
             slowMotion = _uiState.value.cameraMode == CameraMode.SLOW_MOTION,
+            logEnabled = _uiState.value.logModeEnabled,
             lensOption = nextLens
+        )
+        cameraController.applyManualAndLogSettings(
+            _uiState.value.manualSettings,
+            nextLens,
+            _uiState.value.logModeEnabled
         )
     }
 
     fun setVideoFormat(resolution: VideoResolution, fps: Int, codec: VideoCodec) {
+        if (_uiState.value.isRecording) {
+            _uiState.update { it.copy(statusBannerMessage = "Stop recording before changing format") }
+            return
+        }
         val caps = _uiState.value.capabilities
+        val activeLens = activeLensOption()
         val safeCodec = if (codec == VideoCodec.H265 && !caps.supportsH265Hardware) VideoCodec.H264 else codec
-        val safeFps = if (caps.supportedFps.contains(fps)) fps else 30
-        _uiState.update { it.copy(resolution = resolution, targetFps = safeFps, videoCodec = safeCodec) }
-        viewModelScope.launch { settingsRepo.setVideoFormat(resolution, safeFps, safeCodec) }
+
+        val requestedStatus = activeLens?.formatStatus(resolution, fps)
+        if (requestedStatus != null && !requestedStatus.isSupported) {
+            val reason = requestedStatus.unavailableReason ?: "${resolution.label} ${fps}fps unavailable on this device"
+            _uiState.update { it.copy(statusBannerMessage = "Unavailable: $reason") }
+            return
+        }
+
+        val (safeRes, safeFps) = resolveBestSupportedFormat(activeLens, resolution, fps, caps)
+        _uiState.update { it.copy(resolution = safeRes, targetFps = safeFps, videoCodec = safeCodec) }
+        viewModelScope.launch { settingsRepo.setVideoFormat(safeRes, safeFps, safeCodec) }
         cameraController.rebind(
             cameraId = _uiState.value.activeCameraId,
-            resolution = resolution,
+            resolution = safeRes,
             fps = safeFps,
             slowMotion = _uiState.value.cameraMode == CameraMode.SLOW_MOTION,
-            lensOption = activeLensOption()
+            logEnabled = _uiState.value.logModeEnabled,
+            lensOption = activeLens
         )
+        cameraController.applyManualAndLogSettings(
+            _uiState.value.manualSettings,
+            activeLens,
+            _uiState.value.logModeEnabled
+        )
+    }
+
+    fun toggleLogMode() {
+        val next = !_uiState.value.logModeEnabled
+        setLogSettings(logEnabled = next, rec709MonitorEnabled = _uiState.value.logMonitoringRec709Enabled)
+    }
+
+    fun setLogSettings(logEnabled: Boolean, rec709MonitorEnabled: Boolean) {
+        val lens = activeLensOption()
+        val banner = if (logEnabled) {
+            lens?.logHardwareTier?.honestDescription
+                ?: "Custom Flat Profile enabled (monitoring LUT excluded from recording)"
+        } else null
+        _uiState.update {
+            it.copy(
+                logModeEnabled = logEnabled,
+                logMonitoringRec709Enabled = rec709MonitorEnabled,
+                logSplitCompare = if (!logEnabled) false else it.logSplitCompare,
+                statusBannerMessage = banner
+            )
+        }
+        viewModelScope.launch { settingsRepo.setLogSettings(logEnabled, rec709MonitorEnabled) }
+        cameraController.applyManualAndLogSettings(_uiState.value.manualSettings, lens, logEnabled)
+        syncGpuPipeline()
+        refreshColorLabPreview()
+    }
+
+    fun toggleLogSplitCompare() {
+        _uiState.update { it.copy(logSplitCompare = !it.logSplitCompare) }
+        syncGpuPipeline()
+    }
+
+    fun setLogSplitPosition(fraction: Float) {
+        _uiState.update { it.copy(logSplitPosition = fraction.coerceIn(0.1f, 0.9f)) }
+        syncGpuPipeline()
+    }
+
+    fun toggleAudioRecording() {
+        if (_uiState.value.isRecording) return
+        val next = !_uiState.value.audioRecordingEnabled
+        _uiState.update {
+            it.copy(
+                audioRecordingEnabled = next,
+                audioLevelNormalized = if (next) it.audioLevelNormalized else 0f,
+                audioDb = if (next) it.audioDb else -60f
+            )
+        }
+        if (next) {
+            audioMonitor.startIdleMonitoring(viewModelScope)
+        } else {
+            audioMonitor.stopIdleMonitoring()
+        }
+        viewModelScope.launch { settingsRepo.setAudioRecordingEnabled(next) }
     }
 
     fun setPerformanceProfile(profile: PerformanceProfile) {
@@ -428,10 +559,15 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
         if (s.isRecording) {
             cameraController.stopRecording()
         } else {
+            if (s.availableStorageMb in 1L..250L) {
+                _uiState.update { it.copy(statusBannerMessage = "Low storage warning: only ${s.availableStorageMb} MB free") }
+            }
             cameraController.startRecording(
                 isTimeLapse = s.cameraMode == CameraMode.TIME_LAPSE,
                 timeLapseIntervalSec = s.timeLapseIntervalSec,
                 codec = s.videoCodec,
+                audioEnabled = s.audioRecordingEnabled,
+                logEnabled = s.logModeEnabled,
                 onBeforeAudioCapture = { audioMonitor.stopIdleMonitoring() }
             )
         }
@@ -626,7 +762,7 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
     fun updateManualSettings(transform: (ManualCameraSettings) -> ManualCameraSettings) {
         val updated = transform(_uiState.value.manualSettings)
         _uiState.update { it.copy(manualSettings = updated) }
-        cameraController.applyManualSettings(updated, activeLensOption())
+        cameraController.applyManualAndLogSettings(updated, activeLensOption(), _uiState.value.logModeEnabled)
         syncGpuPipeline()
     }
 
@@ -718,6 +854,30 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(exportStatusMessage = null) }
     }
 
+    private fun resolveBestSupportedFormat(
+        lens: CameraLensOption?,
+        requestedRes: VideoResolution,
+        requestedFps: Int,
+        caps: DeviceCapabilities
+    ): Pair<VideoResolution, Int> {
+        val matrix = lens?.formatMatrix?.takeIf { it.isNotEmpty() } ?: caps.defaultFormatMatrix
+        if (matrix.isEmpty()) {
+            val safeRes = if (caps.supportedResolutions.contains(requestedRes)) requestedRes else VideoResolution.FHD_1080P
+            val safeFps = if (caps.supportedFps.contains(requestedFps)) requestedFps else 30
+            return safeRes to safeFps
+        }
+        val exact = matrix.firstOrNull { it.resolution == requestedRes && it.fps == requestedFps && it.isSupported }
+        if (exact != null) return exact.resolution to exact.fps
+
+        val sameResOtherFps = matrix.firstOrNull { it.resolution == requestedRes && it.isSupported && it.fps == 30 }
+            ?: matrix.firstOrNull { it.resolution == requestedRes && it.isSupported }
+        if (sameResOtherFps != null) return sameResOtherFps.resolution to sameResOtherFps.fps
+
+        val fallback = matrix.firstOrNull { it.resolution == VideoResolution.FHD_1080P && it.fps == 30 && it.isSupported }
+            ?: matrix.firstOrNull { it.isSupported }
+        return if (fallback != null) fallback.resolution to fallback.fps else VideoResolution.FHD_1080P to 30
+    }
+
     private fun activeLensOption(): CameraLensOption? {
         val id = _uiState.value.activeCameraId
         return _uiState.value.capabilities.availableCameras.firstOrNull { it.cameraId == id }
@@ -744,7 +904,11 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
             lutIntensity = s.activeLutIntensity,
             showFocusPeaking = s.monitoring.showFocusPeaking,
             performanceProfile = s.performanceProfile,
-            bypassEffectsForCompare = s.bypassCompareActive
+            bypassEffectsForCompare = s.bypassCompareActive,
+            logModeEnabled = s.logModeEnabled,
+            logMonitorRec709 = s.logMonitoringRec709Enabled,
+            logSplitCompare = s.logSplitCompare,
+            logSplitPosition = s.logSplitPosition
         )
         cameraController.updateGpuParams(gpuParams, s.cameraMode, s.performanceProfile)
     }
@@ -760,7 +924,8 @@ class CineFlowViewModel(application: Application) : AndroidViewModel(application
                 lut = activeLut,
                 lutIntensity = s.activeLutIntensity,
                 grading = s.colorGrading,
-                lens = s.lensEffects
+                lens = s.lensEffects,
+                previewAsLogToRec709 = s.logModeEnabled && s.logMonitoringRec709Enabled
             )
             withContext(Dispatchers.Main) {
                 _uiState.update { it.copy(colorLabPreviewBitmap = processed) }

@@ -231,14 +231,31 @@ fun GalleryScreen(
                                         .background(CineObsidian.copy(alpha = 0.78f))
                                         .padding(horizontal = 5.dp, vertical = 2.dp)
                                 )
+                                if (clip.sidecar.isLogProfile) {
+                                    Text(
+                                        text = "LOG",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CineObsidian,
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(6.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(CineCyan)
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
 
                             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(clip.displayName, style = MaterialTheme.typography.titleSmall, color = CineIvory, maxLines = 1)
                                 Text(
-                                    text = "${clip.width}x${clip.height} • ${clip.sidecar.lutName}",
+                                    text = if (clip.sidecar.isLogProfile) {
+                                        "${clip.width}x${clip.height} • Clean LOG"
+                                    } else {
+                                        "${clip.width}x${clip.height} • ${clip.sidecar.lutName}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = CineAmber,
+                                    color = if (clip.sidecar.isLogProfile) CineCyan else CineAmber,
                                     maxLines = 1
                                 )
                                 Row(
@@ -295,7 +312,12 @@ fun GalleryScreen(
                     Text("File Size: ${String.format(Locale.US, "%.2f", clip.sizeBytes / (1024f * 1024f))} MB", style = MaterialTheme.typography.bodySmall)
                     Text("Recorded: $dateText", style = MaterialTheme.typography.bodySmall)
                     Text("Camera Mode: ${clip.sidecar.cameraMode}", style = MaterialTheme.typography.bodySmall)
-                    Text("Applied LUT: ${clip.sidecar.lutName}", style = MaterialTheme.typography.bodySmall, color = CineAmber)
+                    if (clip.sidecar.isLogProfile) {
+                        Text("Color Profile: ${clip.sidecar.logProfileLabel ?: "Flat LOG (Clean Unbaked)"}", style = MaterialTheme.typography.bodySmall, color = CineCyan)
+                        Text("Preview Monitoring LUT: ${clip.sidecar.monitoringLutName ?: clip.sidecar.lutName} (not baked)", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        Text("Applied LUT: ${clip.sidecar.lutName}", style = MaterialTheme.typography.bodySmall, color = CineAmber)
+                    }
                     Text("Lens Simulation: ${clip.sidecar.lensSimulation}", style = MaterialTheme.typography.bodySmall)
                     Text("Codec / FPS: ${clip.sidecar.codec} • ${clip.sidecar.targetFps} FPS", style = MaterialTheme.typography.bodySmall)
                     Text("Portrait Bokeh: ${if (clip.sidecar.bokehEnabled) "Active" else "Off"}", style = MaterialTheme.typography.bodySmall)
@@ -377,7 +399,14 @@ fun GalleryScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Resolution", style = MaterialTheme.typography.labelMedium, color = CineSilver)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(VideoResolution.FHD_1080P, VideoResolution.HD_720P).forEach { r ->
+                        val resOptions = buildList {
+                            if (uiState.capabilities.supportedResolutions.contains(VideoResolution.UHD_4K)) {
+                                add(VideoResolution.UHD_4K)
+                            }
+                            add(VideoResolution.FHD_1080P)
+                            add(VideoResolution.HD_720P)
+                        }
+                        resOptions.forEach { r ->
                             FilterChip(
                                 selected = exportRes == r,
                                 onClick = { exportRes = r },
@@ -389,7 +418,7 @@ fun GalleryScreen(
 
                     Text("Frame Rate", style = MaterialTheme.typography.labelMedium, color = CineSilver)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val fpsList = if (uiState.capabilities.supportedFps.contains(60)) listOf(30, 60) else listOf(30)
+                        val fpsList = uiState.capabilities.supportedFps.ifEmpty { listOf(30) }
                         fpsList.forEach { fps ->
                             FilterChip(
                                 selected = exportFps == fps,
@@ -466,7 +495,12 @@ private fun VideoPlayerModal(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(clip.displayName, style = MaterialTheme.typography.titleSmall, color = CineIvory, maxLines = 1)
-                Text("${clip.sidecar.cameraMode} • LUT: ${clip.sidecar.lutName}", style = MaterialTheme.typography.labelSmall, color = CineAmber)
+                val metaSubtitle = if (clip.sidecar.isLogProfile) {
+                    "Clean LOG Recording • Monitored with ${clip.sidecar.monitoringLutName ?: clip.sidecar.lutName}"
+                } else {
+                    "${clip.sidecar.cameraMode} • LUT: ${clip.sidecar.lutName}"
+                }
+                Text(metaSubtitle, style = MaterialTheme.typography.labelSmall, color = if (clip.sidecar.isLogProfile) CineCyan else CineAmber)
             }
             IconButton(onClick = onClose) {
                 Icon(Icons.Default.Close, contentDescription = "Close player", tint = CineIvory)

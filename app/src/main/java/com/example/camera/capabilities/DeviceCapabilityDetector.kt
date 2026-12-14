@@ -4,22 +4,39 @@ import android.app.ActivityManager
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.CamcorderProfile
+import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.media.MediaRecorder
 import android.opengl.EGL14
+import android.os.Build
 import android.util.Range
+import android.util.Size
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.DynamicRange
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.Quality
 import androidx.camera.video.Recorder
 import com.example.settings.CameraLensOption
 import com.example.settings.DeviceCapabilities
+import com.example.settings.FormatCapabilityOption
 import com.example.settings.PerformanceProfile
 import com.example.settings.VideoResolution
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 object DeviceCapabilityDetector {
+
+    val STANDARD_FPS_OPTIONS = listOf(24, 30, 60)
 
     @OptIn(
         ExperimentalCamera2Interop::class,
@@ -28,6 +45,14 @@ object DeviceCapabilityDetector {
     fun detect(context: Context, cameraProvider: ProcessCameraProvider? = null): DeviceCapabilities {
         val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val lenses = mutableListOf<CameraLensOption>()
+
+        val hwAvcCaps = findHardwareVideoCapabilities(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val hwHevcCaps = findHardwareVideoCapabilities(MediaFormat.MIMETYPE_VIDEO_HEVC)
+        val allEncoderCaps = listOfNotNull(hwAvcCaps, hwHevcCaps)
+
+        val cameraInfosById: Map<String, CameraInfo> = cameraProvider?.availableCameraInfos
+            ?.associateBy { info -> Camera2CameraInfo.from(info).cameraId }
+            ?: emptyMap()
 
         try {
             for (cameraId in cameraManager.cameraIdList) {
@@ -51,10 +76,27 @@ object DeviceCapabilityDetector {
                 val stabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
                 val supportsStab = stabModes.any { it != CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_OFF }
 
+                val tonemapModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+                val tonemapMaxPoints = chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0
+                val supportsContrastCurve = tonemapModes.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) && tonemapMaxPoints >= 4
+
+                val supports10BitHlg = checkTenBitHlgSupport(chars, caps)
+                val aeFpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList() ?: emptyList()
+                val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val camInfo = cameraInfosById[cameraId]
+
+                val formatMatrix = buildLensFormatMatrix(
+                    cameraId = cameraId,
+                    streamMap = streamMap,
+                    aeFpsRanges = aeFpsRanges,
+                    cameraInfo = camInfo,
+                    encoderCaps = allEncoderCaps
+                )
+
                 val label = buildString {
                     append(if (isFront) "Front" else "Back")
                     if (primaryFocal != null) {
-                        append(" • ${String.format("%.1f", primaryFocal)}mm")
+                        append(" • ${String.format(Locale.US, "%.1f", primaryFocal)}mm")
                     }
                 }
 
@@ -72,7 +114,12 @@ object DeviceCapabilityDetector {
                         exposureCompRange = aeCompRange,
                         exposureCompStep = aeCompStep,
                         supportedAwbModes = awbModes,
-                        supportsVideoStabilization = supportsStab
+                        supportsVideoStabilization = supportsStab,
+                        supportsContrastCurveTonemap = supportsContrastCurve,
+                        tonemapMaxCurvePoints = tonemapMaxPoints,
+                        supports10BitHlg = supports10BitHlg,
+                        aeTargetFpsRanges = aeFpsRanges,
+                        formatMatrix = formatMatrix
                     )
                 )
             }
@@ -80,10 +127,22 @@ object DeviceCapabilityDetector {
             // Keep safe fallback if CameraManager query fails
         }
 
-        val supportedResolutions = mutableListOf<VideoResolution>()
-        val highSpeedFps = mutableSetOf<Int>()
-        val standardFps = mutableSetOf(30)
+        val primaryBackLens = lenses.firstOrNull { !it.isFront } ?: lenses.firstOrNull()
+        val defaultMatrix = primaryBackLens?.formatMatrix ?: emptyList()
 
+        val supportedResolutions = VideoResolution.entries.filter { res ->
+            defaultMatrix.any { it.resolution == res && it.isSupported }
+        }.ifEmpty {
+            listOf(VideoResolution.FHD_1080P, VideoResolution.HD_720P)
+        }
+
+        val supportedFps = STANDARD_FPS_OPTIONS.filter { fps ->
+            defaultMatrix.any { it.fps == fps && it.isSupported }
+        }.ifEmpty {
+            listOf(30)
+        }
+
+        val highSpeedFps = mutableSetOf<Int>()
         if (cameraProvider != null) {
             try {
                 val backInfo = cameraProvider.availableCameraInfos.firstOrNull { info ->
@@ -92,23 +151,16 @@ object DeviceCapabilityDetector {
                 } ?: cameraProvider.availableCameraInfos.firstOrNull()
 
                 if (backInfo != null) {
-                    val videoCaps = Recorder.getVideoCapabilities(backInfo)
-                    val qualities = videoCaps.getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
-                    if (qualities.contains(Quality.UHD)) supportedResolutions.add(VideoResolution.UHD_4K)
-                    if (qualities.contains(Quality.FHD)) supportedResolutions.add(VideoResolution.FHD_1080P)
-                    if (qualities.contains(Quality.HD)) supportedResolutions.add(VideoResolution.HD_720P)
-
+                    val backId = Camera2CameraInfo.from(backInfo).cameraId
                     val fpsRanges = backInfo.supportedFrameRateRanges
-                    if (fpsRanges.any { it.upper >= 60 }) {
-                        standardFps.add(60)
-                    }
-
-                    val hsCaps = Recorder.getHighSpeedVideoCapabilities(backInfo)
-                    if (hsCaps != null) {
-                        val hsQualities = hsCaps.getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
-                        if (hsQualities.isNotEmpty()) {
-                            highSpeedFps.add(120)
-                            if (fpsRanges.any { it.upper >= 240 }) highSpeedFps.add(240)
+                    if (hasAnyHighSpeedCamcorderProfile(backId)) {
+                        val hsCaps = Recorder.getHighSpeedVideoCapabilities(backInfo)
+                        if (hsCaps != null) {
+                            val hsQualities = hsCaps.getSupportedQualities(DynamicRange.SDR)
+                            if (hsQualities.isNotEmpty()) {
+                                highSpeedFps.add(120)
+                                if (fpsRanges.any { it.upper >= 240 }) highSpeedFps.add(240)
+                            }
                         }
                     }
                 }
@@ -116,12 +168,8 @@ object DeviceCapabilityDetector {
             }
         }
 
-        if (supportedResolutions.isEmpty()) {
-            supportedResolutions.addAll(listOf(VideoResolution.FHD_1080P, VideoResolution.HD_720P))
-        }
-
-        val hasH264Hw = hasHardwareEncoder(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val hasH265Hw = hasHardwareEncoder(MediaFormat.MIMETYPE_VIDEO_HEVC)
+        val hasH264Hw = hwAvcCaps != null
+        val hasH265Hw = hwHevcCaps != null
 
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
@@ -141,28 +189,305 @@ object DeviceCapabilityDetector {
         return DeviceCapabilities(
             availableCameras = lenses,
             supportedResolutions = supportedResolutions,
-            supportedFps = standardFps.sorted(),
+            supportedFps = supportedFps,
             highSpeedFpsOptions = highSpeedFps.sorted(),
             supportsH264Hardware = hasH264Hw,
             supportsH265Hardware = hasH265Hw,
             glEsVersion = glEsVersion,
             totalRamMb = totalMb,
             availableRamMb = availMb,
-            recommendedProfile = recommended
+            recommendedProfile = recommended,
+            defaultFormatMatrix = defaultMatrix
         )
     }
 
-    private fun hasHardwareEncoder(mimeType: String): Boolean {
+    fun hasAnyCamcorderProfile(cameraId: String?): Boolean {
+        val camIdInt = cameraId?.toIntOrNull() ?: return false
+        return try {
+            listOf(
+                CamcorderProfile.QUALITY_HIGH,
+                CamcorderProfile.QUALITY_LOW,
+                CamcorderProfile.QUALITY_2160P,
+                CamcorderProfile.QUALITY_1080P,
+                CamcorderProfile.QUALITY_720P,
+                CamcorderProfile.QUALITY_480P
+            ).any { quality -> CamcorderProfile.hasProfile(camIdInt, quality) }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun hasAnyHighSpeedCamcorderProfile(cameraId: String?): Boolean {
+        val camIdInt = cameraId?.toIntOrNull() ?: return false
+        return try {
+            listOf(
+                CamcorderProfile.QUALITY_HIGH_SPEED_HIGH,
+                CamcorderProfile.QUALITY_HIGH_SPEED_2160P,
+                CamcorderProfile.QUALITY_HIGH_SPEED_1080P,
+                CamcorderProfile.QUALITY_HIGH_SPEED_720P,
+                CamcorderProfile.QUALITY_HIGH_SPEED_480P,
+                CamcorderProfile.QUALITY_HIGH_SPEED_LOW
+            ).any { quality -> CamcorderProfile.hasProfile(camIdInt, quality) }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun resolveSupportedVideoQualities(
+        cameraId: String?,
+        cameraInfo: CameraInfo?
+    ): Pair<List<Quality>, Int> {
+        if (cameraInfo == null) return emptyList<Quality>() to Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+
+        if (hasAnyCamcorderProfile(cameraId)) {
+            val camcorderQualities = try {
+                Recorder.getVideoCapabilities(cameraInfo, Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE)
+                    .getSupportedQualities(DynamicRange.SDR)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (camcorderQualities.isNotEmpty()) {
+                return camcorderQualities to Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
+            }
+        }
+
+        val codecQualities = try {
+            Recorder.getVideoCapabilities(cameraInfo, Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES)
+                .getSupportedQualities(DynamicRange.SDR)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return codecQualities to Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+    }
+
+    private fun checkTenBitHlgSupport(chars: CameraCharacteristics, caps: IntArray): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        val hasTenBitCap = caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT)
+        if (!hasTenBitCap) return false
+        val profiles = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles
+            ?: return false
+        return profiles.contains(DynamicRangeProfiles.HLG10)
+    }
+
+    @OptIn(androidx.camera.video.ExperimentalHighSpeedVideo::class)
+    private fun buildLensFormatMatrix(
+        cameraId: String,
+        streamMap: StreamConfigurationMap?,
+        aeFpsRanges: List<Range<Int>>,
+        cameraInfo: CameraInfo?,
+        encoderCaps: List<MediaCodecInfo.VideoCapabilities>
+    ): List<FormatCapabilityOption> {
+        val outputSizes = streamMap?.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
+        val (cameraXQualities, _) = resolveSupportedVideoQualities(cameraId, cameraInfo)
+        val hsQualities = if (cameraInfo != null && hasAnyHighSpeedCamcorderProfile(cameraId)) {
+            try {
+                Recorder.getHighSpeedVideoCapabilities(cameraInfo)?.getSupportedQualities(DynamicRange.SDR).orEmpty()
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        val result = mutableListOf<FormatCapabilityOption>()
+        for (res in VideoResolution.entries) {
+            val matchingSize = findMatchingOutputSize(outputSizes, res)
+            val qualityMatch = when (res) {
+                VideoResolution.UHD_4K -> Quality.UHD
+                VideoResolution.FHD_1080P -> Quality.FHD
+                VideoResolution.HD_720P -> Quality.HD
+            }
+            val resolutionSupported = (cameraXQualities.isEmpty() && matchingSize != null) ||
+                cameraXQualities.contains(qualityMatch) ||
+                matchingSize != null
+
+            val minFrameDurationNs = if (streamMap != null && matchingSize != null) {
+                try {
+                    streamMap.getOutputMinFrameDuration(MediaRecorder::class.java, matchingSize)
+                } catch (_: Exception) {
+                    0L
+                }
+            } else 0L
+
+            val hsRangesAtSize = if (streamMap != null && matchingSize != null) {
+                try {
+                    streamMap.getHighSpeedVideoFpsRangesFor(matchingSize)?.toList().orEmpty()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            } else emptyList()
+
+            val supportsHighSpeed60 = hsRangesAtSize.any { it.upper >= 60 } ||
+                (hsQualities.contains(qualityMatch) && res != VideoResolution.UHD_4K)
+
+            for (fps in STANDARD_FPS_OPTIONS) {
+                val encoderSupported = if (encoderCaps.isEmpty()) {
+                    true
+                } else {
+                    encoderCaps.any { caps ->
+                        isEncoderSizeRateSupported(caps, res.width, res.height, fps.toDouble())
+                    }
+                }
+                result.add(
+                    evaluateFormatSupport(
+                        resolution = res,
+                        fps = fps,
+                        resolutionSupported = resolutionSupported,
+                        minFrameDurationNs = minFrameDurationNs,
+                        aeFpsRanges = aeFpsRanges.map { it.lower to it.upper },
+                        supportsHighSpeed60 = supportsHighSpeed60,
+                        encoderSupported = encoderSupported
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /**
+     * Pure capability evaluation logic shared by runtime Camera2/MediaCodec detection and JVM unit tests.
+     */
+    fun evaluateFormatSupport(
+        resolution: VideoResolution,
+        fps: Int,
+        resolutionSupported: Boolean,
+        minFrameDurationNs: Long,
+        aeFpsRanges: List<Pair<Int, Int>>,
+        supportsHighSpeed60: Boolean,
+        encoderSupported: Boolean
+    ): FormatCapabilityOption {
+        if (!resolutionSupported) {
+            return FormatCapabilityOption(
+                resolution = resolution,
+                fps = fps,
+                isSupported = false,
+                maxSensorFps = null,
+                unavailableReason = "${resolution.label} unsupported by camera sensor"
+            )
+        }
+
+        val maxSensorFps = if (minFrameDurationNs > 0L) {
+            (1_000_000_000.0 / minFrameDurationNs.toDouble()).roundToInt()
+        } else {
+            null
+        }
+
+        val aeSupportsFps = when (fps) {
+            24 -> aeFpsRanges.any { (lo, hi) -> hi == 24 || (lo == 24 && hi <= 30) }
+            30 -> aeFpsRanges.isEmpty() || aeFpsRanges.any { (lo, hi) -> lo <= 30 && hi >= 30 }
+            60 -> aeFpsRanges.any { (_, hi) -> hi >= 60 } || supportsHighSpeed60
+            else -> false
+        }
+
+        if (!aeSupportsFps) {
+            return FormatCapabilityOption(
+                resolution = resolution,
+                fps = fps,
+                isSupported = false,
+                maxSensorFps = maxSensorFps,
+                unavailableReason = "${fps} FPS AE range unavailable on this lens"
+            )
+        }
+
+        // Verify per-resolution sensor readout bandwidth (e.g. 4K often caps at 30 FPS even if 1080p runs 60 FPS)
+        val sensorBandwidthOk = if (minFrameDurationNs > 0L) {
+            val effectiveMaxFps = 1_000_000_000.0 / minFrameDurationNs.toDouble()
+            effectiveMaxFps >= (fps * 0.90) || (fps == 60 && supportsHighSpeed60)
+        } else {
+            true
+        }
+
+        if (!sensorBandwidthOk) {
+            return FormatCapabilityOption(
+                resolution = resolution,
+                fps = fps,
+                isSupported = false,
+                maxSensorFps = maxSensorFps,
+                unavailableReason = "Sensor max ${maxSensorFps ?: 30} FPS at ${resolution.label}"
+            )
+        }
+
+        if (!encoderSupported) {
+            return FormatCapabilityOption(
+                resolution = resolution,
+                fps = fps,
+                isSupported = false,
+                maxSensorFps = maxSensorFps,
+                unavailableReason = "Hardware encoder limit at ${resolution.label} ${fps}fps"
+            )
+        }
+
+        return FormatCapabilityOption(
+            resolution = resolution,
+            fps = fps,
+            isSupported = true,
+            maxSensorFps = maxSensorFps,
+            unavailableReason = null
+        )
+    }
+
+    private fun findMatchingOutputSize(sizes: List<Size>, resolution: VideoResolution): Size? {
+        if (sizes.isEmpty()) return null
+        val exact = sizes.firstOrNull {
+            (it.width == resolution.width && it.height == resolution.height) ||
+                (it.width == resolution.height && it.height == resolution.width)
+        }
+        if (exact != null) return exact
+        return sizes.firstOrNull { s ->
+            val longSide = max(s.width, s.height)
+            val shortSide = min(s.width, s.height)
+            longSide >= resolution.width && shortSide >= resolution.height
+        }
+    }
+
+    private fun isEncoderSizeRateSupported(
+        caps: MediaCodecInfo.VideoCapabilities,
+        width: Int,
+        height: Int,
+        fps: Double
+    ): Boolean {
+        return try {
+            caps.areSizeAndRateSupported(width, height, fps) ||
+                caps.areSizeAndRateSupported(height, width, fps)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun findHardwareVideoCapabilities(mimeType: String): MediaCodecInfo.VideoCapabilities? {
         return try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            list.codecInfos.any { info ->
+            val hwEncoder = list.codecInfos.firstOrNull { info ->
                 info.isEncoder &&
                     info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) } &&
                     !info.name.contains("OMX.google", ignoreCase = true) &&
                     !info.name.contains("c2.android", ignoreCase = true)
+            } ?: list.codecInfos.firstOrNull { info ->
+                info.isEncoder && info.supportedTypes.any { it.equals(mimeType, ignoreCase = true) }
             }
+            hwEncoder?.getCapabilitiesForType(mimeType)?.videoCapabilities
         } catch (_: Exception) {
-            mimeType == MediaFormat.MIMETYPE_VIDEO_AVC
+            null
+        }
+    }
+
+    fun bestFpsRangeForTarget(aeRanges: List<Range<Int>>, targetFps: Int): Range<Int>? {
+        val pairs = aeRanges.map { it.lower to it.upper }
+        val chosen = bestFpsPairForTarget(pairs, targetFps) ?: return null
+        return aeRanges.firstOrNull { it.lower == chosen.first && it.upper == chosen.second }
+    }
+
+    fun bestFpsPairForTarget(aeRanges: List<Pair<Int, Int>>, targetFps: Int): Pair<Int, Int>? {
+        if (aeRanges.isEmpty()) return null
+        return when (targetFps) {
+            24 -> aeRanges.firstOrNull { it.first == 24 && it.second == 24 }
+                ?: aeRanges.firstOrNull { it.second == 24 }
+                ?: aeRanges.firstOrNull { it.first == 24 }
+            60 -> aeRanges.firstOrNull { it.first == 60 && it.second == 60 }
+                ?: aeRanges.firstOrNull { it.second >= 60 && it.first >= 30 }
+                ?: aeRanges.firstOrNull { it.second >= 60 }
+            else -> aeRanges.firstOrNull { it.first == 30 && it.second == 30 }
+                ?: aeRanges.firstOrNull { it.second == 30 }
         }
     }
 

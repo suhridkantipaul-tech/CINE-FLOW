@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.TonemapCurve
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -13,6 +14,7 @@ import android.util.Log
 import android.util.Range
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -40,6 +42,7 @@ import com.example.camera.capabilities.DeviceCapabilityDetector
 import com.example.camera.recording.TimeLapseVideoEncoder
 import com.example.gpu.CineFlowSurfaceProcessor
 import com.example.gpu.GpuPipelineParams
+import com.example.lut.LogColorMath
 import com.example.segmentation.FrameTelemetrySnapshot
 import com.example.segmentation.HumanSegmentationEngine
 import com.example.settings.CameraLensOption
@@ -101,6 +104,7 @@ class CameraController(
     private var currentResolution: VideoResolution = VideoResolution.FHD_1080P
     private var currentFps: Int = 30
     private var currentSlowMotion: Boolean = false
+    private var currentLogEnabled: Boolean = false
     private var currentTorchEnabled: Boolean = false
     private var currentZoomRatio: Float = 1.0f
 
@@ -136,6 +140,7 @@ class CameraController(
         resolution: VideoResolution = currentResolution,
         fps: Int = currentFps,
         slowMotion: Boolean = currentSlowMotion,
+        logEnabled: Boolean = currentLogEnabled,
         lensOption: CameraLensOption? = null
     ) {
         val owner = lastLifecycleOwner ?: return
@@ -143,9 +148,11 @@ class CameraController(
         currentResolution = resolution
         currentFps = fps
         currentSlowMotion = slowMotion
+        currentLogEnabled = logEnabled
         bindCamera(owner, lensOption)
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
     private fun bindCamera(lifecycleOwner: LifecycleOwner, lensOption: CameraLensOption?) {
         val provider = cameraProvider ?: return
         val sp = surfaceProvider ?: return
@@ -153,45 +160,77 @@ class CameraController(
         val isFront = lensOption?.isFront == true
         segmentationEngine.isFrontCamera = isFront
 
-        try {
-            provider.unbindAll()
+        val selector = DeviceCapabilityDetector.selectorForCameraId(currentCameraId)
+        val cameraInfo = try {
+            selector.filter(provider.availableCameraInfos).firstOrNull()
+        } catch (_: Exception) {
+            null
+        }
 
-            val selector = DeviceCapabilityDetector.selectorForCameraId(currentCameraId)
+        val desiredQuality = when (currentResolution) {
+            VideoResolution.UHD_4K -> Quality.UHD
+            VideoResolution.FHD_1080P -> Quality.FHD
+            VideoResolution.HD_720P -> Quality.HD
+        }
 
-            val quality = when (currentResolution) {
-                VideoResolution.UHD_4K -> Quality.UHD
-                VideoResolution.FHD_1080P -> Quality.FHD
-                VideoResolution.HD_720P -> Quality.HD
-            }
-            val qualitySelector = QualitySelector.from(
-                quality,
-                FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+        val (supportedQualities, capabilitiesSource) = resolveRecorderConfig(
+            cameraId = currentCameraId,
+            cameraInfo = cameraInfo,
+            desiredQuality = desiredQuality
+        )
+
+        val qualitySelector = when {
+            supportedQualities.contains(desiredQuality) -> QualitySelector.from(
+                desiredQuality,
+                FallbackStrategy.lowerQualityOrHigherThan(desiredQuality)
             )
+            supportedQualities.isNotEmpty() -> QualitySelector.fromOrderedList(
+                supportedQualities,
+                FallbackStrategy.lowerQualityOrHigherThan(supportedQualities.first())
+            )
+            else -> null
+        }
 
-            val prev = Preview.Builder()
+        val targetFpsRange = lensOption?.let {
+            DeviceCapabilityDetector.bestFpsRangeForTarget(it.aeTargetFpsRanges, currentFps)
+        }
+
+        fun buildPreview(): Preview {
+            val previewBuilder = Preview.Builder()
                 .setTargetRotation(Surface.ROTATION_0)
-                .build()
-                .apply {
-                    setSurfaceProvider(sp)
-                }
-            preview = prev
+            if (targetFpsRange != null && !currentSlowMotion) {
+                previewBuilder.setTargetFrameRate(targetFpsRange)
+                Camera2Interop.Extender(previewBuilder)
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, targetFpsRange)
+            }
+            return previewBuilder.build().apply {
+                setSurfaceProvider(sp)
+            }
+        }
+
+        fun buildVideoCapture(qs: QualitySelector, capSource: Int): VideoCapture<Recorder> {
+            val baseBitrate = when (currentResolution) {
+                VideoResolution.UHD_4K -> if (currentFps >= 60) 65_000_000 else 45_000_000
+                VideoResolution.FHD_1080P -> if (currentFps >= 60) 28_000_000 else 18_000_000
+                VideoResolution.HD_720P -> if (currentFps >= 60) 14_000_000 else 10_000_000
+            }
+            val targetBitrate = if (currentLogEnabled) (baseBitrate * 1.20).toInt() else baseBitrate
 
             val recorder = Recorder.Builder()
-                .setQualitySelector(qualitySelector)
-                .setTargetVideoEncodingBitRate(
-                    when (currentResolution) {
-                        VideoResolution.UHD_4K -> 36_000_000
-                        VideoResolution.FHD_1080P -> 18_000_000
-                        VideoResolution.HD_720P -> 10_000_000
-                    }
-                )
+                .setQualitySelector(qs)
+                .setVideoCapabilitiesSource(capSource)
+                .setTargetVideoEncodingBitRate(targetBitrate)
                 .build()
-            val vc = VideoCapture.Builder(recorder)
+            val vcBuilder = VideoCapture.Builder(recorder)
                 .setTargetRotation(Surface.ROTATION_0)
-                .build()
-            videoCapture = vc
+            if (targetFpsRange != null && !currentSlowMotion) {
+                vcBuilder.setTargetFrameRate(targetFpsRange)
+            }
+            return vcBuilder.build()
+        }
 
-            val analysis = ImageAnalysis.Builder()
+        fun buildAnalysis(): ImageAnalysis {
+            return ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setTargetRotation(Surface.ROTATION_0)
                 .build()
@@ -200,14 +239,10 @@ class CameraController(
                         segmentationEngine.processImageProxy(imageProxy)
                     }
                 }
-            imageAnalysis = analysis
+        }
 
-            // Slow-motion path using HighSpeedVideoSessionConfig when hardware supports it
-            if (currentSlowMotion && bindHighSpeedIfSupported(provider, lifecycleOwner, selector, prev, vc)) {
-                return
-            }
-
-            val cameraEffect = CineFlowCameraEffect(
+        fun buildCameraEffect(): CineFlowCameraEffect {
+            return CineFlowCameraEffect(
                 targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
                 executor = surfaceProcessor.glExecutor,
                 processor = surfaceProcessor,
@@ -215,30 +250,167 @@ class CameraController(
                     Log.e("CineFlowCameraEffect", "Effect pipeline error", t)
                 }
             )
+        }
 
-            val useCaseGroup = UseCaseGroup.Builder()
-                .addUseCase(prev)
-                .addUseCase(vc)
-                .addUseCase(analysis)
-                .addEffect(cameraEffect)
-                .build()
+        // Slow-motion path using HighSpeedVideoSessionConfig when hardware supports it
+        if (currentSlowMotion && qualitySelector != null) {
+            val prevHs = buildPreview()
+            val vcHs = buildVideoCapture(qualitySelector, capabilitiesSource)
+            if (bindHighSpeedIfSupported(provider, lifecycleOwner, selector, prevHs, vcHs)) {
+                preview = prevHs
+                videoCapture = vcHs
+                return
+            }
+        }
 
-            boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, useCaseGroup)
-        } catch (e: Exception) {
-            Log.e("CameraController", "Binding camera failed, falling back to basic Preview+Video", e)
+        // Primary path: Preview + VideoCapture + ImageAnalysis + OpenGL CameraEffect
+        if (qualitySelector != null) {
             try {
                 provider.unbindAll()
-                val selector = DeviceCapabilityDetector.selectorForCameraId(currentCameraId)
-                val prev = Preview.Builder().build().apply { setSurfaceProvider(sp) }
-                val vc = VideoCapture.withOutput(Recorder.Builder().build())
+                val prev = buildPreview()
+                val vc = buildVideoCapture(qualitySelector, capabilitiesSource)
+                val analysis = buildAnalysis()
                 preview = prev
                 videoCapture = vc
+                imageAnalysis = analysis
+
+                val useCaseGroup = UseCaseGroup.Builder()
+                    .addUseCase(prev)
+                    .addUseCase(vc)
+                    .addUseCase(analysis)
+                    .addEffect(buildCameraEffect())
+                    .build()
+
+                boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, useCaseGroup)
+                return
+            } catch (e: Exception) {
+                Log.w("CameraController", "Full GPU+Analysis pipeline unsupported, trying GPU Preview+Video", e)
+            }
+
+            // Tier 2 fallback: Preview + VideoCapture + OpenGL CameraEffect (drops ImageAnalysis if concurrent limit reached)
+            try {
+                provider.unbindAll()
+                val prev = buildPreview()
+                val vc = buildVideoCapture(qualitySelector, capabilitiesSource)
+                preview = prev
+                videoCapture = vc
+                imageAnalysis = null
+
+                val useCaseGroup = UseCaseGroup.Builder()
+                    .addUseCase(prev)
+                    .addUseCase(vc)
+                    .addEffect(buildCameraEffect())
+                    .build()
+
+                boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, useCaseGroup)
+                return
+            } catch (e: Exception) {
+                Log.w("CameraController", "GPU Preview+Video unsupported, trying basic Preview+Video", e)
+            }
+
+            // Tier 3 fallback: Basic Preview + VideoCapture without CameraEffect
+            try {
+                provider.unbindAll()
+                val prev = Preview.Builder().build().apply { setSurfaceProvider(sp) }
+                val vc = buildVideoCapture(qualitySelector, capabilitiesSource)
+                preview = prev
+                videoCapture = vc
+                imageAnalysis = null
                 boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, prev, vc)
                 onCameraError("GPU effect fallback active on this camera stream")
+                return
+            } catch (e: Exception) {
+                Log.w("CameraController", "Basic Preview+Video failed, binding Preview only", e)
+            }
+        }
+
+        // Tier 4 fallback: Preview (+ Analysis + Preview-only GPU effect) when camera exposes no supported video EncoderProfiles/codecs
+        try {
+            provider.unbindAll()
+            val prev = buildPreview()
+            val analysis = buildAnalysis()
+            preview = prev
+            videoCapture = null
+            imageAnalysis = analysis
+
+            val previewEffect = CineFlowCameraEffect(
+                targets = CameraEffect.PREVIEW,
+                executor = surfaceProcessor.glExecutor,
+                processor = surfaceProcessor,
+                errorListener = { t -> Log.e("CineFlowCameraEffect", "Preview effect error", t) }
+            )
+            val previewGroup = UseCaseGroup.Builder()
+                .addUseCase(prev)
+                .addUseCase(analysis)
+                .addEffect(previewEffect)
+                .build()
+            boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, previewGroup)
+            if (qualitySelector == null) {
+                onCameraError("Live preview active (no video encoder profile reported on this camera)")
+            }
+        } catch (e: Exception) {
+            try {
+                provider.unbindAll()
+                val prev = Preview.Builder().build().apply { setSurfaceProvider(sp) }
+                preview = prev
+                videoCapture = null
+                imageAnalysis = null
+                boundCamera = provider.bindToLifecycle(lifecycleOwner, selector, prev)
             } catch (e2: Exception) {
+                Log.e("CameraController", "Camera binding failed", e2)
                 onCameraError("Camera binding failed: ${e2.message}")
             }
         }
+    }
+
+    private fun resolveRecorderConfig(
+        cameraId: String?,
+        cameraInfo: androidx.camera.core.CameraInfo?,
+        desiredQuality: Quality
+    ): Pair<List<Quality>, Int> {
+        if (cameraInfo == null) {
+            return listOf(Quality.FHD, Quality.HD, Quality.SD) to
+                Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+        }
+
+        if (DeviceCapabilityDetector.hasAnyCamcorderProfile(cameraId)) {
+            val camcorderQualities = try {
+                Recorder.getVideoCapabilities(
+                    cameraInfo,
+                    Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
+                ).getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (camcorderQualities.contains(desiredQuality)) {
+                return camcorderQualities to Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
+            }
+            val codecQualities = try {
+                Recorder.getVideoCapabilities(
+                    cameraInfo,
+                    Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+                ).getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (codecQualities.contains(desiredQuality)) {
+                return codecQualities to Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+            }
+            if (camcorderQualities.isNotEmpty()) {
+                return camcorderQualities to Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
+            }
+            return codecQualities to Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+        }
+
+        val codecQualities = try {
+            Recorder.getVideoCapabilities(
+                cameraInfo,
+                Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+            ).getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return codecQualities to Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
     }
 
     @OptIn(
@@ -253,6 +425,7 @@ class CameraController(
         vc: VideoCapture<Recorder>
     ): Boolean {
         return try {
+            if (!DeviceCapabilityDetector.hasAnyHighSpeedCamcorderProfile(currentCameraId)) return false
             val infos = selector.filter(provider.availableCameraInfos)
             val info = infos.firstOrNull() ?: return false
             val hsCaps = Recorder.getHighSpeedVideoCapabilities(info) ?: return false
@@ -281,7 +454,12 @@ class CameraController(
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    fun applyManualSettings(manual: ManualCameraSettings, lens: CameraLensOption?) {
+    fun applyManualAndLogSettings(
+        manual: ManualCameraSettings,
+        lens: CameraLensOption?,
+        logEnabled: Boolean
+    ) {
+        currentLogEnabled = logEnabled
         val cam = boundCamera ?: return
         try {
             val c2Control = Camera2CameraControl.from(cam.cameraControl)
@@ -328,6 +506,26 @@ class CameraController(
                 }
             }
 
+            // Hardware ISP Tone-Mapping bypass for LOG mode when Camera2 TONEMAP_MODE_CONTRAST_CURVE is supported
+            if (lens?.supportsContrastCurveTonemap == true) {
+                if (logEnabled) {
+                    val pts = LogColorMath.buildFlatIspTonemapPoints(lens.tonemapMaxCurvePoints)
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.TONEMAP_MODE,
+                        CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE
+                    )
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.TONEMAP_CURVE,
+                        TonemapCurve(pts, pts, pts)
+                    )
+                } else {
+                    builder.setCaptureRequestOption(
+                        CaptureRequest.TONEMAP_MODE,
+                        CaptureRequest.TONEMAP_MODE_FAST
+                    )
+                }
+            }
+
             c2Control.setCaptureRequestOptions(builder.build())
 
             val clampedEv = lens?.exposureCompRange?.let {
@@ -370,16 +568,21 @@ class CameraController(
         isTimeLapse: Boolean,
         timeLapseIntervalSec: Float,
         codec: VideoCodec,
+        audioEnabled: Boolean,
+        logEnabled: Boolean,
         onBeforeAudioCapture: () -> Unit
     ) {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val displayName = "CINEFLOW_${timestamp}.mp4"
+        val prefix = if (logEnabled) "CINEFLOW_LOG" else "CINEFLOW"
+        val displayName = "${prefix}_${timestamp}.mp4"
 
         if (isTimeLapse) {
+            val tlW = currentResolution.height.coerceAtMost(1080)
+            val tlH = currentResolution.width.coerceAtMost(1920)
             val encoder = TimeLapseVideoEncoder(
                 context = context,
-                width = 1080,
-                height = 1920,
+                width = tlW,
+                height = tlH,
                 codec = codec,
                 outputFps = 30
             )
@@ -391,7 +594,7 @@ class CameraController(
             timeLapseEncoder = encoder
             activeTimeLapseName = displayName
             val intervalNs = (timeLapseIntervalSec * 1_000_000_000.0).toLong().coerceAtLeast(250_000_000L)
-            surfaceProcessor.attachExtraTimeLapseSurface(surf, 1080, 1920, intervalNs) {
+            surfaceProcessor.attachExtraTimeLapseSurface(surf, tlW, tlH, intervalNs) {
                 encoder.drainEncoder(false)
             }
             onRecordingStateChanged(true, 0L, null, displayName)
@@ -403,7 +606,9 @@ class CameraController(
             return
         }
 
-        onBeforeAudioCapture()
+        if (audioEnabled) {
+            onBeforeAudioCapture()
+        }
 
         val contentValues = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
@@ -422,7 +627,7 @@ class CameraController(
         var pending = vc.output.prepareRecording(context, outputOptions)
         val hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        if (hasAudio) {
+        if (audioEnabled && hasAudio) {
             pending = pending.withAudioEnabled()
         }
 

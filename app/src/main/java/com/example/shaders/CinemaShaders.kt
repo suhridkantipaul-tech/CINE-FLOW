@@ -184,7 +184,7 @@ void main() {
 }
 """
 
-    // Pass 4: Foreground/Background Composite + Non-Destructive Color Grading + 3D LUT + Lens Optical Effects
+    // Pass 4: Foreground/Background Composite + Clean LOG Recording (attachment 0) + Preview Monitoring LUT/Grading (attachment 1)
     const val COMPOSITE_GRADE_LUT_LENS_FRAGMENT = """#version 300 es
 precision highp float;
 uniform sampler2D uSceneTex;
@@ -199,6 +199,13 @@ uniform float uTime;
 uniform float uBokehEnabled;
 uniform float uBokehIntensity;
 uniform float uDepthIntensity;
+
+// LOG & Monitoring Separation
+uniform float uLogMode;
+uniform float uLogMonitorRec709;
+uniform float uLogSplitCompare;
+uniform float uLogSplitPos;
+uniform float uBypassCompare;
 
 // LUT
 uniform float uLutEnabled;
@@ -229,7 +236,8 @@ uniform float uHighlightGlow;
 uniform float uFilmGrain;
 
 in vec2 vRawUv;
-out vec4 fragColor;
+layout(location = 0) out vec4 fragRecord;
+layout(location = 1) out vec4 fragPreview;
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -237,27 +245,27 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-void main() {
-    vec3 sharp = texture(uSceneTex, vRawUv).rgb;
+vec3 encodeCineLog(vec3 col) {
+    vec3 c = clamp(col, 0.0, 1.0);
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    vec3 gamutCompressed = mix(vec3(luma), c, 0.82);
+    // Logarithmic highlight rolloff + lifted shadow floor [0.075 .. 0.920]
+    float denom = log(9.0);
+    return clamp(0.075 + 0.845 * (log(1.0 + 8.0 * gamutCompressed) / denom), 0.0, 1.0);
+}
 
-    // Subtle unsharp mask on foreground/scene before composite
-    if (uSharpness > 0.01) {
-        vec3 n = texture(uSceneTex, vRawUv + vec2(0.0, uTexelSize.y)).rgb;
-        vec3 s = texture(uSceneTex, vRawUv - vec2(0.0, uTexelSize.y)).rgb;
-        vec3 e = texture(uSceneTex, vRawUv + vec2(uTexelSize.x, 0.0)).rgb;
-        vec3 w = texture(uSceneTex, vRawUv - vec2(uTexelSize.x, 0.0)).rgb;
-        vec3 blur4 = (n + s + e + w) * 0.25;
-        sharp = clamp(sharp + (sharp - blur4) * uSharpness * 1.4, 0.0, 1.0);
-    }
+vec3 decodeCineLogToRec709(vec3 logCol) {
+    vec3 u = clamp((logCol - 0.075) / 0.845, 0.0, 1.0);
+    vec3 lin = clamp((pow(vec3(9.0), u) - 1.0) / 8.0, 0.0, 1.0);
+    float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    vec3 restored = clamp(mix(vec3(luma), lin, 1.18), 0.0, 1.0);
+    // Filmic Rec.709 display curve
+    vec3 sCurve = restored * restored * (3.0 - 2.0 * restored);
+    return clamp(mix(restored, sCurve, 0.35), 0.0, 1.0);
+}
 
-    vec3 col = sharp;
-    if (uBokehEnabled > 0.5) {
-        vec3 bokeh = texture(uBokehTex, vRawUv).rgb;
-        float fgMask = texture(uMaskTex, vRawUv).r;
-        float blendAmt = clamp(uBokehIntensity * mix(0.65, 1.15, uDepthIntensity), 0.0, 1.0);
-        vec3 bgMixed = mix(sharp, bokeh, blendAmt);
-        col = mix(bgMixed, sharp, fgMask);
-    }
+vec3 applyGradingAndLut(vec3 inputCol, float baseLuma) {
+    vec3 col = inputCol;
 
     // 1. Exposure + WB Temperature / Tint
     float expMul = pow(2.0, uExposure);
@@ -311,9 +319,7 @@ void main() {
         float brightMask = smoothstep(0.55, 0.98, glowLuma);
 
         col += glowAcc * brightMask * (uBloom * 0.35 + uHighlightGlow * 0.30);
-        // Pro-Mist Diffusion softens contrast slightly around mid-highs
         col = mix(col, max(col, glowAcc), uDiffusion * 0.25);
-        // Halation warm red-amber film scatter
         col += vec3(1.0, 0.28, 0.08) * brightMask * uHalation * 0.28;
     }
 
@@ -338,7 +344,7 @@ void main() {
     // 8. Film Grain
     if (uFilmGrain > 0.005) {
         float n = hash12(vRawUv * vec2(1280.0, 720.0) + fract(uTime * 17.3)) - 0.5;
-        float grainWeight = 1.0 - abs(luma2 - 0.5) * 0.9;
+        float grainWeight = 1.0 - abs(baseLuma - 0.5) * 0.9;
         col += n * uFilmGrain * 0.14 * grainWeight;
     }
 
@@ -350,7 +356,64 @@ void main() {
         col *= vig;
     }
 
-    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+    return clamp(col, 0.0, 1.0);
+}
+
+void main() {
+    vec3 sharp = texture(uSceneTex, vRawUv).rgb;
+
+    // Subtle unsharp mask on foreground/scene before composite
+    if (uSharpness > 0.01) {
+        vec3 n = texture(uSceneTex, vRawUv + vec2(0.0, uTexelSize.y)).rgb;
+        vec3 s = texture(uSceneTex, vRawUv - vec2(0.0, uTexelSize.y)).rgb;
+        vec3 e = texture(uSceneTex, vRawUv + vec2(uTexelSize.x, 0.0)).rgb;
+        vec3 w = texture(uSceneTex, vRawUv - vec2(uTexelSize.x, 0.0)).rgb;
+        vec3 blur4 = (n + s + e + w) * 0.25;
+        sharp = clamp(sharp + (sharp - blur4) * uSharpness * 1.4, 0.0, 1.0);
+    }
+
+    vec3 baseCol = sharp;
+    if (uBokehEnabled > 0.5) {
+        vec3 bokeh = texture(uBokehTex, vRawUv).rgb;
+        float fgMask = texture(uMaskTex, vRawUv).r;
+        float blendAmt = clamp(uBokehIntensity * mix(0.65, 1.15, uDepthIntensity), 0.0, 1.0);
+        vec3 bgMixed = mix(sharp, bokeh, blendAmt);
+        baseCol = mix(bgMixed, sharp, fgMask);
+    }
+
+    float baseLuma = dot(baseCol, vec3(0.2126, 0.7152, 0.0722));
+
+    if (uLogMode > 0.5) {
+        // Recording pipeline ALWAYS receives clean, flat LOG footage (never baked with monitoring LUT)
+        vec3 logClean = encodeCineLog(baseCol);
+        fragRecord = vec4(logClean, 1.0);
+
+        // Preview Monitoring Pipeline (separated from recording!)
+        vec3 monitorCol;
+        if (uBypassCompare > 0.5) {
+            monitorCol = logClean;
+        } else {
+            vec3 monitorBase = uLogMonitorRec709 > 0.5 ? decodeCineLogToRec709(logClean) : logClean;
+            if (uLogMonitorRec709 > 0.5 || uLutEnabled > 0.5) {
+                monitorCol = applyGradingAndLut(monitorBase, baseLuma);
+            } else {
+                monitorCol = logClean;
+            }
+        }
+
+        if (uLogSplitCompare > 0.5 && uBypassCompare < 0.5) {
+            if (abs(vRawUv.x - uLogSplitPos) < 0.0025) {
+                monitorCol = vec3(0.957, 0.635, 0.380); // CineAmber divider
+            } else if (vRawUv.x < uLogSplitPos) {
+                monitorCol = logClean;
+            }
+        }
+        fragPreview = vec4(monitorCol, 1.0);
+    } else {
+        vec3 graded = applyGradingAndLut(baseCol, baseLuma);
+        fragRecord = vec4(graded, 1.0);
+        fragPreview = vec4(uBypassCompare > 0.5 ? baseCol : graded, 1.0);
+    }
 }
 """
 

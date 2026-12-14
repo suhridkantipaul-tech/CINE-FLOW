@@ -15,7 +15,8 @@ object LutBitmapProcessor {
         lut: CubeLut3D?,
         lutIntensity: Float,
         grading: ColorGradingSettings = ColorGradingSettings(),
-        lens: LensEffectsSettings? = null
+        lens: LensEffectsSettings? = null,
+        previewAsLogToRec709: Boolean = false
     ): Bitmap {
         val w = source.width
         val h = source.height
@@ -37,6 +38,14 @@ object LutBitmapProcessor {
                 var r = ((px ushr 16) and 0xFF) / 255f
                 var g = ((px ushr 8) and 0xFF) / 255f
                 var b = (px and 0xFF) / 255f
+
+                if (previewAsLogToRec709) {
+                    val encoded = LogColorMath.encodeCineLog(r, g, b)
+                    val decoded = LogColorMath.decodeCineLogToRec709(encoded[0], encoded[1], encoded[2])
+                    r = decoded[0]
+                    g = decoded[1]
+                    b = decoded[2]
+                }
 
                 // Exposure & WB Temperature / Tint
                 r *= expMul * (1f + grading.temperature * 0.18f + grading.tint * 0.06f)

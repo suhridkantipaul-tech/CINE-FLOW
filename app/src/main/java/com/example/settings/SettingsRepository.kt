@@ -35,7 +35,10 @@ data class PersistedAppPreferences(
     val monitoring: MonitoringSettings = MonitoringSettings(),
     val preferredCodec: VideoCodec = VideoCodec.H264,
     val preferredResolution: VideoResolution = VideoResolution.FHD_1080P,
-    val preferredFps: Int = 30
+    val preferredFps: Int = 30,
+    val logModeEnabled: Boolean = false,
+    val logMonitoringRec709Enabled: Boolean = true,
+    val audioRecordingEnabled: Boolean = true
 )
 
 class SettingsRepository(private val context: Context) {
@@ -60,6 +63,9 @@ class SettingsRepository(private val context: Context) {
         val MON_SAFE_AREA = booleanPreferencesKey("mon_safe_area")
         val MON_AUDIO = booleanPreferencesKey("mon_audio")
         val MON_FPS = booleanPreferencesKey("mon_fps")
+        val LOG_MODE_ENABLED = booleanPreferencesKey("log_mode_enabled")
+        val LOG_MONITOR_REC709 = booleanPreferencesKey("log_monitor_rec709")
+        val AUDIO_RECORDING_ENABLED = booleanPreferencesKey("audio_recording_enabled")
     }
 
     val preferencesFlow: Flow<PersistedAppPreferences> = context.cineFlowDataStore.data.map { prefs ->
@@ -89,7 +95,10 @@ class SettingsRepository(private val context: Context) {
             preferredResolution = prefs[Keys.PREFERRED_RES]?.let { name ->
                 VideoResolution.entries.firstOrNull { it.name == name }
             } ?: VideoResolution.FHD_1080P,
-            preferredFps = prefs[Keys.PREFERRED_FPS] ?: 30
+            preferredFps = prefs[Keys.PREFERRED_FPS] ?: 30,
+            logModeEnabled = prefs[Keys.LOG_MODE_ENABLED] ?: false,
+            logMonitoringRec709Enabled = prefs[Keys.LOG_MONITOR_REC709] ?: true,
+            audioRecordingEnabled = prefs[Keys.AUDIO_RECORDING_ENABLED] ?: true
         )
     }
 
@@ -163,6 +172,19 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PREFERRED_RES] = resolution.name
             prefs[Keys.PREFERRED_FPS] = fps
             prefs[Keys.PREFERRED_CODEC] = codec.name
+        }
+    }
+
+    suspend fun setLogSettings(logEnabled: Boolean, rec709MonitorEnabled: Boolean) {
+        context.cineFlowDataStore.edit { prefs ->
+            prefs[Keys.LOG_MODE_ENABLED] = logEnabled
+            prefs[Keys.LOG_MONITOR_REC709] = rec709MonitorEnabled
+        }
+    }
+
+    suspend fun setAudioRecordingEnabled(enabled: Boolean) {
+        context.cineFlowDataStore.edit { prefs ->
+            prefs[Keys.AUDIO_RECORDING_ENABLED] = enabled
         }
     }
 

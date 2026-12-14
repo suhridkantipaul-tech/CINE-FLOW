@@ -20,7 +20,10 @@ data class ClipSidecarMetadata(
     val lensSimulation: String = "35mm Cinema",
     val codec: String = "H.264",
     val targetFps: Int = 30,
-    val bokehEnabled: Boolean = false
+    val bokehEnabled: Boolean = false,
+    val isLogProfile: Boolean = false,
+    val logProfileLabel: String = "",
+    val monitoringLutName: String = "None"
 )
 
 data class CinemaClip(
@@ -49,6 +52,9 @@ class GalleryRepository(private val context: Context) {
                 put("codec", meta.codec)
                 put("targetFps", meta.targetFps)
                 put("bokehEnabled", meta.bokehEnabled)
+                put("isLogProfile", meta.isLogProfile)
+                put("logProfileLabel", meta.logProfileLabel)
+                put("monitoringLutName", meta.monitoringLutName)
             }
             file.writeText(json.toString())
         } catch (_: Exception) {
@@ -66,7 +72,10 @@ class GalleryRepository(private val context: Context) {
                 lensSimulation = o.optString("lensSimulation", "35mm Cinema"),
                 codec = o.optString("codec", "H.264"),
                 targetFps = o.optInt("targetFps", 30),
-                bokehEnabled = o.optBoolean("bokehEnabled", false)
+                bokehEnabled = o.optBoolean("bokehEnabled", false),
+                isLogProfile = o.optBoolean("isLogProfile", false),
+                logProfileLabel = o.optString("logProfileLabel", ""),
+                monitoringLutName = o.optString("monitoringLutName", "None")
             )
         } catch (_: Exception) {
             ClipSidecarMetadata()

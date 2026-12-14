@@ -209,18 +209,27 @@ fun ColorLabScreen(
                     .background(CineAmber)
             )
             Text(
-                text = "GRADED${activeLut?.let { " • ${it.name}" } ?: ""}",
+                text = buildString {
+                    if (uiState.logModeEnabled && uiState.logMonitoringRec709Enabled) {
+                        append("LOG -> REC.709")
+                    } else if (uiState.logModeEnabled) {
+                        append("RAW LOG + LUT")
+                    } else {
+                        append("GRADED")
+                    }
+                    activeLut?.let { append(" • ${it.name}") }
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = CineObsidian,
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(8.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(CineAmber)
+                    .background(if (uiState.logModeEnabled && uiState.logMonitoringRec709Enabled) CineCyan else CineAmber)
                     .padding(horizontal = 6.dp, vertical = 3.dp)
             )
             Text(
-                text = "ORIGINAL (DRAG WIPE)",
+                text = if (uiState.logModeEnabled) "FLAT LOG (DRAG WIPE)" else "ORIGINAL (DRAG WIPE)",
                 style = MaterialTheme.typography.labelSmall,
                 color = CineIvory,
                 modifier = Modifier
